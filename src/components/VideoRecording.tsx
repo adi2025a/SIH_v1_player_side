@@ -16,25 +16,29 @@ export const VideoRecording: React.FC<VideoRecordingProps> = ({
   onRecordingComplete,
 }) => {
   const [isRecording, setIsRecording] = useState(false);
-  const [situpCount, setSitupCount] = useState(0);
+  const [repCount, setRepCount] = useState(0);
+  const [statusText, setStatusText] = useState("");
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
 
-  // --- Situp state machine refs ---
-  const stateRef = useRef<"DOWN" | "UP">("DOWN");
+  // State machine refs
+  const stateRef = useRef<string>("DOWN");
   const lastTransitionRef = useRef<number>(performance.now());
   const emaRef = useRef<number | null>(null);
 
-  // Thresholds
-  const ANGLE_UP = 80; // torso folded (sitting up)
-  const ANGLE_DOWN = 140; // torso extended (lying down)
-  const MIN_REP_TIME = 500; // ms between reps
-  const ALPHA = 0.2; // smoothing factor
+  // thresholds
+  const ANGLE_UP = 80;
+  const ANGLE_DOWN = 140;
+  const PUSHUP_DOWN = 70;   // elbow bent
+  const PUSHUP_UP = 160;    // arm straight
+  const JUMP_THRESHOLD = 40; // px relative Y difference
+  const MIN_REP_TIME = 500;
+  const ALPHA = 0.2;
 
-  // --- Utility: angle between three points ---
+  // angle util
   const calculateAngle = (a: any, b: any, c: any) => {
     const radians =
       Math.atan2(c.y - b.y, c.x - b.x) -
@@ -69,7 +73,6 @@ export const VideoRecording: React.FC<VideoRecordingProps> = ({
       ctx.drawImage(results.image, 0, 0, canvas.width, canvas.height);
 
       if (results.poseLandmarks) {
-        // ✅ Draw skeleton
         drawingUtils.drawConnectors(ctx, results.poseLandmarks, POSE_CONNECTIONS, {
           color: "#00ff22ff",
           lineWidth: 1,
@@ -79,40 +82,107 @@ export const VideoRecording: React.FC<VideoRecordingProps> = ({
           radius: 1,
         });
 
-        // Landmarks for hip angle
-        const shoulder = results.poseLandmarks[11]; // left shoulder
-        const hip = results.poseLandmarks[23]; // left hip
-        const knee = results.poseLandmarks[25]; // left knee
+        const now = performance.now();
 
-        if (shoulder && hip && knee) {
-          let angle = calculateAngle(shoulder, hip, knee);
+        // ------- Activity specific detection -------
+        switch (selectedActivity.id) {
+          case "situps": {
+            const shoulder = results.poseLandmarks[11];
+            const hip = results.poseLandmarks[23];
+            const knee = results.poseLandmarks[25];
+            if (shoulder && hip && knee) {
+              let angle = calculateAngle(shoulder, hip, knee);
+              if (emaRef.current == null) emaRef.current = angle;
+              emaRef.current = ALPHA * angle + (1 - ALPHA) * emaRef.current;
+              const smoothed = emaRef.current;
 
-          // --- Exponential smoothing ---
-          if (emaRef.current == null) emaRef.current = angle;
-          emaRef.current =
-            ALPHA * angle + (1 - ALPHA) * emaRef.current;
-          const smoothed = emaRef.current;
-
-          const now = performance.now();
-
-          // --- State machine ---
-          if (stateRef.current === "DOWN" && smoothed < ANGLE_UP) {
-            // Going UP
-            stateRef.current = "UP";
-            lastTransitionRef.current = now;
-          } else if (stateRef.current === "UP" && smoothed > ANGLE_DOWN) {
-            // Completed a rep
-            if (now - lastTransitionRef.current > MIN_REP_TIME) {
-              setSitupCount((prev) => prev + 1);
+              if (stateRef.current === "DOWN" && smoothed < ANGLE_UP) {
+                stateRef.current = "UP";
+                lastTransitionRef.current = now;
+              } else if (stateRef.current === "UP" && smoothed > ANGLE_DOWN) {
+                if (now - lastTransitionRef.current > MIN_REP_TIME) {
+                  setRepCount((prev) => prev + 1);
+                }
+                stateRef.current = "DOWN";
+                lastTransitionRef.current = now;
+              }
+              setStatusText(`Angle: ${smoothed.toFixed(1)}`);
             }
-            stateRef.current = "DOWN";
-            lastTransitionRef.current = now;
+            break;
           }
 
-          // Debug: show current angle
-          ctx.fillStyle = "white";
-          ctx.font = "16px Arial";
-          ctx.fillText(`Angle: ${smoothed.toFixed(1)}`, 10, 20);
+          case "pushups": {
+            const shoulder = results.poseLandmarks[11];
+            const elbow = results.poseLandmarks[13];
+            const wrist = results.poseLandmarks[15];
+            if (shoulder && elbow && wrist) {
+              let angle = calculateAngle(shoulder, elbow, wrist);
+              if (emaRef.current == null) emaRef.current = angle;
+              emaRef.current = ALPHA * angle + (1 - ALPHA) * emaRef.current;
+              const smoothed = emaRef.current;
+
+              if (stateRef.current === "UP" && smoothed < PUSHUP_DOWN) {
+                stateRef.current = "DOWN";
+                lastTransitionRef.current = now;
+              } else if (stateRef.current === "DOWN" && smoothed > PUSHUP_UP) {
+                if (now - lastTransitionRef.current > MIN_REP_TIME) {
+                  setRepCount((prev) => prev + 1);
+                }
+                stateRef.current = "UP";
+                lastTransitionRef.current = now;
+              }
+              setStatusText(`Elbow Angle: ${smoothed.toFixed(1)}`);
+            }
+            break;
+          }
+
+          case "running": {
+            // Simple cadence estimate based on ankle Y oscillation
+            const leftAnkle = results.poseLandmarks[27];
+            const rightAnkle = results.poseLandmarks[28];
+            if (leftAnkle && rightAnkle) {
+              const avgY = (leftAnkle.y + rightAnkle.y) / 2;
+              if (emaRef.current == null) emaRef.current = avgY;
+              emaRef.current = ALPHA * avgY + (1 - ALPHA) * emaRef.current;
+              const smoothed = emaRef.current;
+
+              if (stateRef.current === "DOWN" && smoothed < avgY - 0.05) {
+                stateRef.current = "UP";
+                lastTransitionRef.current = now;
+              } else if (stateRef.current === "UP" && smoothed > avgY + 0.05) {
+                if (now - lastTransitionRef.current > 300) {
+                  setRepCount((prev) => prev + 1);
+                }
+                stateRef.current = "DOWN";
+                lastTransitionRef.current = now;
+              }
+              setStatusText(`Cadence count proxy`);
+            }
+            break;
+          }
+
+          case "jumping": {
+            const hip = results.poseLandmarks[23];
+            const ankle = results.poseLandmarks[27];
+            if (hip && ankle) {
+              const heightDiff = (hip.y - ankle.y) * canvas.height;
+              if (stateRef.current === "GROUND" && heightDiff > JUMP_THRESHOLD) {
+                stateRef.current = "AIR";
+                lastTransitionRef.current = now;
+              } else if (stateRef.current === "AIR" && heightDiff < JUMP_THRESHOLD) {
+                if (now - lastTransitionRef.current > 400) {
+                  setRepCount((prev) => prev + 1);
+                }
+                stateRef.current = "GROUND";
+                lastTransitionRef.current = now;
+              }
+              setStatusText(`Jump height proxy: ${heightDiff.toFixed(1)}px`);
+            }
+            break;
+          }
+
+          default:
+            setStatusText("Activity not implemented");
         }
       }
     });
@@ -125,9 +195,9 @@ export const VideoRecording: React.FC<VideoRecordingProps> = ({
       height: 480,
     });
     camera.start();
-  }, []);
+  }, [selectedActivity.id]);
 
-  // Recording logic
+  // recording
   const startRecording = async () => {
     if (!videoRef.current) return;
     setIsRecording(true);
@@ -158,7 +228,9 @@ export const VideoRecording: React.FC<VideoRecordingProps> = ({
       <div className="bg-white rounded-lg w-full max-w-4xl flex flex-col overflow-hidden">
         {/* Header */}
         <div className="flex justify-between items-center p-4 border-b bg-gray-100">
-          <h2 className="text-xl font-bold">Situp Detection</h2>
+          <h2 className="text-xl font-bold">
+            {selectedActivity.name} Detection
+          </h2>
           <Button variant="ghost" onClick={onClose}>
             Close
           </Button>
@@ -169,8 +241,13 @@ export const VideoRecording: React.FC<VideoRecordingProps> = ({
           <video ref={videoRef} autoPlay playsInline muted className="w-full h-full" />
           <canvas ref={canvasRef} className="absolute top-0 left-0 w-full h-full" />
           <div className="absolute top-4 left-4 bg-black bg-opacity-50 text-white px-3 py-1 rounded">
-            Situps: {situpCount}
+            {selectedActivity.name} Count: {repCount}
           </div>
+          {statusText && (
+            <div className="absolute top-12 left-4 bg-black bg-opacity-50 text-white px-3 py-1 rounded text-xs">
+              {statusText}
+            </div>
+          )}
         </div>
 
         {/* Controls */}
